@@ -1206,7 +1206,7 @@ impl Render for ArtistView {
 
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
-        let width = Page::framed_width(window, cx);
+        let width = Page::inset_width(window, cx);
         let resized = self.width.follow(width);
         let scroll = self.scrollbar.read(cx).scroll().clone();
         self.settle_release_padding(scrolled(&scroll));
@@ -1268,7 +1268,6 @@ impl Render for ArtistView {
         let about = self.about(cx);
         let rails = self.recommended(cx);
         let page = Page::new("artist-page", &self.scrollbar)
-            .framed_table()
             .pt(inset)
             .pb(inset)
             .on_scroll(cx.listener(Self::release_scroll))

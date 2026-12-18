@@ -17,8 +17,7 @@ use gpui::{
 use ui::TrafficLightControls;
 use ui::WindowControls;
 use ui::{
-    ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, Slots, Spin,
-    SubmenuState,
+    ActiveTheme as _, Button, Menu, MenuItem, Picker, Popovers, Popup, Slots, Spin, SubmenuState,
 };
 
 use crate::chrome::SidebarRight;
@@ -38,13 +37,6 @@ const SYSTEM_ZOOMS: bool = cfg!(target_os = "windows");
 const SEGMENT_RULE: Pixels = px(1.);
 /// The room between the back, forward and refresh buttons.
 const HISTORY_GAP: Rems = Rems(0.25);
-/// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
-/// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
-const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
-    Some(branch) if !branch.is_empty() => Some(branch),
-    _ => None,
-};
-
 /// Tells whether the page a refresh reloaded is still waiting for its data.
 pub(crate) type Busy = Box<dyn Fn(&App) -> bool>;
 
@@ -654,9 +646,6 @@ impl Render for TitleBar {
                     .gap(panels::spacing(window))
                     .items_center()
                     .when(navigation, |this| this.child(start))
-                    .when(dev_badge_shown(), |this| {
-                        this.child(div().min_w_0().child(dev_badge()))
-                    })
                     .when_else(
                         navigation,
                         |this| this.child(Centred { child: center }),
@@ -755,34 +744,6 @@ fn traffic_lights_inset(settings: &AppSettings, height: Pixels, zoom: f32) -> Op
     #[cfg(not(target_os = "macos"))]
     let _ = (settings, height, zoom);
     None
-}
-
-/// Whether the title bar shows the dev badge. A debug build shows it unless `SONORA_DEV_BADGE=0`
-/// hides it, for screenshots that should look like a release.
-fn dev_badge_shown() -> bool {
-    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(debug_assertions)
-        && *SHOWN.get_or_init(|| std::env::var("SONORA_DEV_BADGE").as_deref() != Ok("0"))
-}
-
-/// The tag a debug build carries in its title bar, so it is never mistaken for a release. It names
-/// the branch the build came from, or says "dev" when the build saw no branch. A long branch is cut
-/// off at the badge's edge, which gives way before the bar's other controls do.
-fn dev_badge() -> impl IntoElement {
-    let (label, text) = match BRANCH {
-        Some(branch) => (
-            t!("app-dev-build-branch", branch = branch),
-            SharedString::new_static(branch),
-        ),
-        None => (t!("app-dev-build"), t!("app-dev-badge")),
-    };
-    div()
-        .id("dev-badge")
-        .role(Role::Label)
-        .aria_value(label)
-        .min_w_0()
-        .ml_1()
-        .child(Badge::text(text).justify_start().overflow_hidden())
 }
 
 /// Opens the screen chosen as the startup page in Settings, where a newly switched provider lands.

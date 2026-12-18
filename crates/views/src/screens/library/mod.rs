@@ -928,7 +928,7 @@ impl LibraryView {
     /// window. Artists get round ones, like their cards.
     fn pending_cards(&self, window: &Window, cx: &App) -> AnyElement {
         let inset = cx.theme().metrics.inset;
-        let room = Page::framed_width(window, cx);
+        let room = Page::inset_width(window, cx);
         let layout = CardGrid::layout(room, window, cx);
         let gap = deck_gap(window);
         let tile = Card::tile_height(layout.card, window, cx);
@@ -960,7 +960,7 @@ impl LibraryView {
     fn cards(&mut self, window: &Window, cx: &App) -> AnyElement {
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
-        let room = Page::framed_width(window, cx);
+        let room = Page::inset_width(window, cx);
         let layout = CardGrid::layout(room, window, cx);
         let columns = layout.columns;
         let card = layout.card;
@@ -1297,11 +1297,10 @@ impl Render for LibraryView {
                 local::unconfigured("configure-local-folder", cx).into_any_element()
             }
             (section, Mode::List) => {
-                // Only the songs have a header, and a table that opens an unframed page meets
-                // its top edge
+                // Only the songs have a header, which needs room above its table.
                 let header = section.listing();
                 let page = Page::new("library-page", &self.scrollbar)
-                    .when(header || Page::framed(window, cx), |page| page.pt(inset))
+                    .when(header, |page| page.pt(inset))
                     .pb(inset)
                     .when(header, |page| {
                         page.sticky_header(

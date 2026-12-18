@@ -337,7 +337,7 @@ impl RadioView {
         cx: &App,
     ) -> AnyElement {
         let inset = cx.theme().metrics.inset;
-        let room = Page::framed_width(window, cx);
+        let room = Page::inset_width(window, cx);
         let layout = CardGrid::layout(room, window, cx);
         let rows = shown
             .chunks(layout.columns)

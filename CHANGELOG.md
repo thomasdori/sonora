@@ -11,9 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Play Apple Music stations, which keep going for as long as you listen.
 - Scale the whole interface, icons included, in Settings → Appearance.
+- Browse pinned playlists, folders, and playlists in one sidebar list.
 
 ### Changed
 
+- Show tables directly in the page, without nested frames.
 - Instrumental breaks in synced lyrics show springy, breathing dots instead of notes.
 
 ### Fixed

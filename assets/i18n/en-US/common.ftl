@@ -69,6 +69,8 @@ account-label-numbered = { $label } ({ $number })
 nav-songs = Songs
 nav-albums = Albums
 nav-playlists = Playlists
+sidebar-playlists-toggle = Expand or collapse playlists
+sidebar-folder-toggle = Expand or collapse folder
 nav-artists = Artists
 nav-radio = Radio
 nav-local = Local Music
@@ -119,9 +121,6 @@ library-local-unconfigured = Configure your local library
 
 # app menu
 app-refresh = Refresh
-app-dev-badge = dev
-app-dev-build = Development build
-app-dev-build-branch = Development build of { $branch }
 downloads-active = Downloading
 downloads-left = { $count ->
     [one] { $count } song left

@@ -1,45 +1,31 @@
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use ui::{
-    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Label, MenuItem, Panel, Picker, Pin, PinKind,
-    Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy, drop_gap, drop_into,
-    drop_marker,
+    ActiveTheme as _, Button, DraggedPin, Label, Panel, Pin, PinKind, Popup, SNUG, Scroller,
+    Shield, Side, drop_into as drop_into_bounds,
 };
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, DragMoveEvent, Entity, FontWeight, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, ScrollHandle, SharedString, svg,
+    Pixels, Point, Render, ScrollHandle, SharedString,
 };
 use gpui::{Window, div, px};
-use music::{ItemId, Shape, Track};
-use router::{Destination, Navigation, NavigationEvent, navigate};
+use music::{ItemId, Shape};
+use router::{Destination, LibraryTab, Navigation, NavigationEvent, navigate};
 use state::{
-    Addition, AppSettings, Leaving, Library, Origin, PinSort, Pins, Playback, Shelf, Slot, Sonora,
+    Addition, AppSettings, Filed, Folder, Leaving, Library, Pins, Playback, Shelf, Slot, Sonora,
     Variant,
 };
 
 use crate::chrome::panels;
-use crate::shared::cards::track_status;
 use crate::shared::menus::{ItemMenu, item_menu};
 use crate::shared::nav::nav_icon;
-use crate::shared::pins::leaving;
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
-use crate::shared::station_menu::tune_all;
-
-/// The one drag list the pinned section keeps, so a pin dropped anywhere in it lands in order.
-const PINS: &str = "sidebar-pins";
 
 const MIN_WIDTH: Pixels = px(160.);
 const MAX_WIDTH: Pixels = px(400.);
-const HINT_HEIGHT: Pixels = px(42.);
-const VACANCY_HEIGHT: Pixels = px(88.);
-/// How far the pin mark on a library row falls back from the accent.
-const PIN_MARK: f32 = 0.7;
-/// The space between two pinned entries, the same as the `gap_1` between the rows above them.
-const ROW_GAP: Pixels = px(4.);
 /// The rail's side padding in rem.
 const RAIL_INSET: f32 = 0.5;
 const BORDER: Pixels = px(1.);
@@ -49,6 +35,20 @@ const BAR_INSET: Pixels = px(2.);
 /// The side padding of a navigation row, which the library heading lines up with. It matches
 /// the regular `ui::Button`.
 const ROW_INSET: Pixels = px(12.);
+
+/// One playlist or folder in the sidebar's nested playlist list.
+enum SidebarPlaylistEntry {
+    Playlist {
+        id: ItemId,
+        name: String,
+        pin: Option<Pin>,
+    },
+    Folder {
+        id: ItemId,
+        name: String,
+        entries: Vec<Self>,
+    },
+}
 
 pub(crate) struct SidebarLeft {
     settings: Entity<AppSettings>,
@@ -65,26 +65,23 @@ pub(crate) struct SidebarLeft {
     cramped: bool,
     forced: Option<bool>,
     resize: super::SidebarResize,
-    pinned_open: bool,
-    dropping: bool,
-    drop_gap: Option<usize>,
-    /// The playlist a dragged song is held over, which takes the song instead of a new pin.
-    drop_into: Option<Pin>,
-    playback: Entity<Playback>,
+    playlists_open: bool,
+    folders_open: HashSet<ItemId>,
     pins: Entity<Pins>,
     library: Entity<Library>,
+    playback: Entity<Playback>,
+    drop_into: Option<Pin>,
     track_menu: ItemMenu,
     context_menu: Option<(Pin, Point<Pixels>)>,
     scrollbar: Entity<ui::Scrollbar>,
-    popovers: ui::Popovers,
 }
 
 impl SidebarLeft {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let settings = Sonora::global(cx).settings.clone();
-        let playback = Sonora::global(cx).playback.clone();
         let pins = Sonora::global(cx).pins.clone();
         let library = Sonora::global(cx).library.clone();
+        let playback = Sonora::global(cx).playback.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&pins, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
@@ -108,7 +105,6 @@ impl SidebarLeft {
         let width = sidebar_width(settings.read(cx));
         let open = settings.read(cx).sidebar_open();
         let rail = settings.read(cx).sidebar_rail();
-        let pinned_open = settings.read(cx).sidebar_pinned_open();
         let trail = router::trail(cx);
 
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
@@ -135,17 +131,15 @@ impl SidebarLeft {
             forced: None,
             cramped: false,
             resize: Default::default(),
-            pinned_open,
-            dropping: false,
-            drop_gap: None,
-            drop_into: None,
-            playback,
+            playlists_open: false,
+            folders_open: HashSet::new(),
             pins,
             library,
+            playback,
+            drop_into: None,
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             context_menu: None,
             scrollbar,
-            popovers: ui::Popovers::default(),
         }
     }
 
@@ -158,7 +152,6 @@ impl SidebarLeft {
     fn menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (pin, position) = self.context_menu.clone()?;
         let menu = item_menu(&pin, &self.track_menu, self.playback.clone(), cx);
-
         Some(
             Popup::new(position, menu)
                 .on_close(cx.listener(|this, _, _, cx| this.dismiss_menu(cx))),
@@ -327,18 +320,10 @@ impl SidebarLeft {
                         .into_any_element(),
                 );
             }
-            rows.push(self.gap(cx));
             return rows;
         }
-        let draw = |slot: Slot, cx: &App| {
-            let drawn = panels::items(slot, cx)
-                .into_iter()
-                .map(|item| (item, panels::control(item, slot, variant, window, cx)))
-                .collect();
-            panels::lay_out(slot, drawn, cx)
-        };
-        let top = draw(Slot::Sidebar, cx);
-        let library = draw(Slot::Library, cx);
+        let top = self.navigation_slot(Slot::Sidebar, variant, window, cx);
+        let library = self.navigation_slot(Slot::Library, variant, window, cx);
         let (some_top, some_library) = (!top.is_empty(), !library.is_empty());
         rows.extend(top);
         match folded {
@@ -348,416 +333,273 @@ impl SidebarLeft {
             false => {}
         }
         rows.extend(library);
-        if some_library && !folded {
-            rows.push(self.gap(cx));
-        }
         rows
     }
 
-    /// A heading over a group of entries, set like a settings group's heading. It starts where
-    /// the glyphs of the rows below it start.
-    fn section(&self, key: &'static str, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(theme.metrics.control_small)
-            .pl(ROW_INSET)
-            .mt(theme.metrics.pad)
-            .child(
-                Label::new(i18n::lookup(key, None))
-                    .eyebrow()
-                    .font_weight(FontWeight::MEDIUM),
-            )
-            .into_any_element()
-    }
-
-    /// The space between the library rows and the pinned section under them.
-    fn gap(&self, cx: &App) -> AnyElement {
-        div().h(cx.theme().metrics.pad).into_any_element()
-    }
-
-    /// A rule between two groups on the rail, where there is no room for a heading.
-    fn divider(&self, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-
-        div()
-            .h(BORDER)
-            .mx_2()
-            .my_1()
-            .bg(theme.sidebar_border)
-            .into_any_element()
-    }
-
-    /// The pinned section: its header, and its entries once it is expanded.
-    fn pins(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let header = self.pins_header(cx);
-        if !self.pinned_open {
-            return vec![header];
-        }
-
-        std::iter::once(header)
-            .chain(self.pin_entries(window, cx))
-            .collect()
-    }
-
-    /// The pinned entries, as a `Deck` so only the ones on screen are ever built, or what stands
-    /// in for them while there are none.
-    fn pin_entries(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pins = self.pins.read(cx);
-        let pinned = pins.entries(cx);
-        let rest = match self.settings.read(cx).sidebar_full_library() {
-            true => pins.library(cx),
-            false => Rc::new(Vec::new()),
-        };
-        if pinned.is_empty() && rest.is_empty() {
-            return (!self.folded()).then(|| match self.dropping {
-                true => hint(cx),
-                false => vacancy(),
-            });
-        }
-
-        let held = pinned.len();
-        let count = held + rest.len();
-        let row = match self.folded() {
-            true => ui::Card::glance_size(window, cx),
-            false => ui::snapped(cx.theme().metrics.list_row, window),
-        };
-        Some(
-            Deck::new("sidebar-pins-deck")
-                .rows((0..count).map(|_| row))
-                .gap(ROW_GAP)
-                .draw(cx.processor(move |this, index: usize, _, cx| {
-                    let pin = match index < held {
-                        true => pinned.get(index),
-                        false => rest.get(index - held),
-                    };
-                    match pin {
-                        Some(pin) => this.pin_row(index, pin.clone(), held, count, cx),
-                        None => div().into_any_element(),
+    /// Draws one sidebar slot, expanding Playlists when the full library slot is shown.
+    fn navigation_slot(
+        &self,
+        slot: Slot,
+        variant: Variant,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let drawn = panels::items(slot, cx)
+            .into_iter()
+            .map(|item| {
+                let element = match (slot, item, variant) {
+                    (Slot::Library, state::Item::Playlists, Variant::Full) => {
+                        Some(self.playlists_item(cx))
                     }
-                }))
-                .into_any_element(),
-        )
+                    _ => panels::control(item, slot, variant, window, cx),
+                };
+                (item, element)
+            })
+            .collect();
+        panels::lay_out(slot, drawn, cx)
     }
 
-    fn flip_pins(&mut self, cx: &mut Context<Self>) {
-        self.pinned_open = !self.pinned_open;
-        let open = self.pinned_open;
-        self.settings.update(cx, |settings, cx| {
-            settings.set_sidebar_pinned_open(open, cx)
-        });
-        cx.notify();
-    }
-
-    fn pins_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Draws the Playlists navigation row and, when expanded, its playlist-name links.
+    fn playlists_item(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
-        let open = self.pinned_open;
-        let folded = self.folded();
-        let toggle = match folded {
-            true => nav_icon(
-                "sidebar-pins-toggle",
-                "nav-pinned",
-                "icons/pin.svg",
-                match open {
+        let open = self.playlists_open;
+        let destination = Destination::Library(LibraryTab::Playlists);
+        let active = destination.same_section(&self.trail.read(cx).current());
+        let entries = match open {
+            true => {
+                let pins = self.pins.read(cx).entries(cx);
+                let mut pinned_ids = HashSet::new();
+                let mut pinned_playlists = Vec::new();
+                for pin in pins.iter().filter(|pin| pin.kind == PinKind::Playlist) {
+                    let id = state::pinned_item(pin);
+                    pinned_ids.insert(id.clone());
+                    pinned_playlists.push((
+                        Shelf::of(&id),
+                        SidebarPlaylistEntry::Playlist {
+                            id,
+                            name: pin.title.clone(),
+                            pin: Some(pin.clone()),
+                        },
+                    ));
+                }
+
+                let library = self.library.read(cx);
+                let mut folders = Vec::new();
+                let mut playlists = Vec::new();
+                for shelf in [Shelf::Streaming, Shelf::Local] {
+                    let (shelf_folders, shelf_playlists) =
+                        sidebar_playlists(&library, shelf, &pinned_ids);
+                    folders.extend(shelf_folders.into_iter().map(|entry| (shelf, entry)));
+                    playlists.extend(shelf_playlists.into_iter().map(|entry| (shelf, entry)));
+                }
+                pinned_playlists.extend(folders);
+                pinned_playlists.extend(playlists);
+                pinned_playlists
+            }
+            false => Vec::new(),
+        };
+
+        let row = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .child(
+                crate::shared::nav::nav_row(
+                    "sidebar-playlists-link",
+                    "nav-playlists",
+                    theme.muted_foreground,
+                    theme.sidebar_accent,
+                )
+                .icon(LibraryTab::Playlists.icon())
+                .flex_1()
+                .lit(active, theme.sidebar_accent)
+                .tint(match active {
                     true => theme.foreground,
                     false => theme.muted_foreground,
-                },
-                theme.sidebar_accent,
-            )
-            .aria_expanded(open)
-            .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
-            .into_any_element(),
-            false => self.pins_toggle(cx),
-        };
-
-        div()
-            .id("sidebar-pins-header")
-            .flex()
-            .flex_none()
-            .items_center()
-            // On the rail the toggle stands alone, centred like the icons above it.
-            .map(|header| match folded {
-                true => header.justify_center(),
-                false => header.justify_between(),
-            })
-            .w_full()
-            .min_w_0()
-            .when(!folded, |header| {
-                header
-                    .h(theme.metrics.control_small)
-                    .pl_2()
-                    // Narrower on the right than on the left, so the sort glyph sits where a
-                    // trailing glyph of the rows above would.
-                    .pr_1()
-            })
-            .mt(theme.metrics.pad)
-            .mb(px(2.))
-            .child(toggle)
-            .when(open && !folded, |header| header.child(self.sort_picker(cx)))
-            // Dragging over the header aims at the top of the list, which is otherwise
-            // out of reach above the first entry.
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    // A selection only goes into playlists, so it never takes a place in the list.
-                    if !event.bounds.contains(&event.event.position)
-                        || event.drag(cx).is_group()
-                        || this.drop_gap == Some(0)
-                    {
-                        return;
-                    }
-                    this.drop_gap = Some(0);
-                    this.drop_into = None;
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-    }
-
-    fn pins_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let open = self.pinned_open;
-
-        div()
-            .id("sidebar-pins-toggle")
-            .role(Role::Button)
-            .aria_label(i18n::lookup("nav-pinned", None))
-            .aria_expanded(open)
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .child(
-                svg()
-                    .path(icons::path(chevron(open)))
-                    .flex_none()
-                    .size(theme.text(Text::Small))
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                Label::new(i18n::lookup("nav-pinned", None))
-                    .eyebrow()
-                    .min_w_0()
-                    .truncate(),
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
-            .into_any_element()
-    }
-
-    fn sort_picker(&self, cx: &App) -> AnyElement {
-        let chosen = self.pins.read(cx).sort(cx);
-        let reversed = self.pins.read(cx).reversed(cx);
-        let full = self.settings.read(cx).sidebar_full_library();
-        let arrow = match reversed {
-            true => "icons/chevron-down.svg",
-            false => "icons/chevron-up.svg",
-        };
-        let pins = self.pins.clone();
-
-        Picker::icon(
-            "sidebar-pins-sort",
-            &self.popovers,
-            "icons/arrow-up-down.svg",
-        )
-        .tooltip("tool-sort")
-        .sticky()
-        .width(Picker::NARROW)
-        .tint(match self.pins.read(cx).sorted(cx) {
-            true => cx.theme().primary,
-            false => cx.theme().muted_foreground,
-        })
-        .items(PinSort::ALL.into_iter().map(move |sort| {
-            let pins = pins.clone();
-
-            MenuItem::new(sort.id(), i18n::lookup(sort.key(), None))
-                .selected(Some(sort) == chosen)
-                .when(Some(sort) == chosen, |item| item.icon(arrow))
-                .on_click(move |_, _, cx| {
-                    pins.update(cx, |pins, cx| pins.choose(sort, cx));
                 })
-        }))
-        .item(MenuItem::separator("sidebar-pins-scope"))
-        .item(
-            MenuItem::new(
-                "sidebar-full-library",
-                i18n::lookup("nav-show-full-library", None),
+                .when(active, |button| button.aria_selected(true))
+                .on_click(move |_, _, cx| navigate(destination.clone(), cx)),
             )
-            .checked(full)
-            .on_click({
-                let settings = self.settings.clone();
-                move |_, _, cx| {
-                    settings.update(cx, |settings, cx| {
-                        settings.set_sidebar_full_library(!full, cx)
-                    });
-                }
-            }),
-        )
-        .into_any_element()
-    }
-
-    /// One entry. The first `count` of them are the pins, which carry the drop slots. The rest
-    /// is the library underneath, which can be dragged up into the pins but holds no slot.
-    fn pin_row(
-        &self,
-        index: usize,
-        pin: Pin,
-        count: usize,
-        total: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let accent = theme.sidebar_accent;
-        let destination = Destination::from(&pin);
-        // A station has no page of its own, so its row tunes in rather than opening one
-        let station = (pin.kind == PinKind::Radio).then(|| Track {
-            id: Some(state::pinned_track(&pin)),
-            name: pin.title.clone(),
-            cover: pin.cover.as_deref().map(Into::into),
-            playable: true,
-            ..Track::default()
-        });
-        // and a provider's station has none either, so its row plays it
-        let starts = pin.kind == PinKind::Station;
-        let active = station.is_none() && !starts && destination == self.trail.read(cx).current();
-        let opened = pin.clone();
-        let target = pin.clone();
-        let aimed = self.drop_into.as_ref() == Some(&pin);
-        let held = index < count;
-        // Only worth marking when the library sits alongside, since otherwise every row is a pin.
-        let marked = held && self.settings.read(cx).sidebar_full_library();
-        let edge = match self.drop_gap {
-            Some(gap) if held && gap == index => Some(Edge::Above),
-            Some(gap) if gap == count && index + 1 == count => Some(Edge::Below),
-            _ => None,
-        };
-
-        // a folder has no origin, so its row only opens
-        let origin = Origin::of_pin(&pin);
-        let (tuned, playing) = match (&station, &origin) {
-            (Some(track), _) => track_status(track, &self.playback, cx),
-            (None, Some(origin)) => (false, self.playback.read(cx).engaged(origin, cx)),
-            (None, None) => (false, false),
-        };
-        let plays = station.is_some() || origin.is_some();
-        let warmed = origin.clone();
-        let live = station.is_some();
-        let (started, pressed) = (station.clone(), station);
-        let played = origin.clone().filter(|_| starts);
-
-        let folded = self.folded();
-        let key = format!("{}-{}", pin.kind.key(), pin.id);
-        let card = Card::new(SharedString::from(format!("pinned-{key}")), pin.label())
-            .aria_description(i18n::lookup(pin.kind.key(), None))
-            .cover(pin.cover.clone())
-            .fallback(pin.kind.icon())
-            .when(pin.kind.round(), Card::circle)
-            .when(pin.kind == PinKind::Liked, Card::accent)
-            .when(live, Card::stops)
-            .when(folded, Card::glance)
-            .when(pin.kind == PinKind::Folder && pin.cover.is_some(), |card| {
-                card.glyph(pin.kind.icon())
-            })
-            .when(plays, |card| {
-                card.play(
-                    playing,
-                    cx.listener(move |this, _, _, cx| match (&started, &origin) {
-                        (Some(track), _) if !tuned => tune_all(track, cx),
-                        (Some(_), _) => this
-                            .playback
-                            .update(cx, |playback, cx| playback.toggle_play(cx)),
-                        (None, Some(origin)) => this
-                            .playback
-                            .update(cx, |playback, cx| playback.toggle_origin(origin, cx)),
-                        (None, None) => {}
-                    }),
+            .child(
+                nav_icon(
+                    "sidebar-playlists-toggle",
+                    "sidebar-playlists-toggle",
+                    chevron(open),
+                    theme.muted_foreground,
+                    theme.sidebar_accent,
                 )
-            })
-            .when_some(warmed, |card, warmed| {
-                let playback = self.playback.clone();
-                card.warm(move |_, cx| {
-                    playback.update(cx, |playback, cx| playback.warm_origin(&warmed, cx))
-                })
-            })
-            .tint(match active {
-                true => theme.foreground,
-                false => theme.muted_foreground,
-            })
-            .meta(caption(pin.kind.key(), marked, cx))
-            .lit(active && !aimed, accent)
-            .chosen(aimed)
-            // A folded row is only its cover, which opens the page, so a station there takes
-            // over the play control the cover drops: a tuned one pauses or stops.
-            .press(cx.listener(move |this, _, _, cx| {
-                match &pressed {
-                    Some(_) if folded && tuned => this
-                        .playback
-                        .update(cx, |playback, cx| playback.toggle_play(cx)),
-                    Some(track) => tune_all(track, cx),
-                    None => match &played {
-                        Some(origin) => this
-                            .playback
-                            .update(cx, |playback, cx| playback.toggle_origin(origin, cx)),
-                        None => navigate(destination.clone(), cx),
-                    },
-                }
-            }))
-            .menu(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.track_menu.reset(cx);
-                this.context_menu = Some((opened.clone(), event.position));
-                cx.notify();
-            }))
-            .when_else(
-                held,
-                |card| card.pin_from(pin.clone(), Spot::new(PINS, index)),
-                |card| card.pin(pin.clone()),
-            )
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    let Some(gap) = drop_gap(event.bounds, event.event.position, index) else {
-                        // A fast move can skip the edges, so the row lets go of its aim itself.
-                        if this.drop_into.as_ref() == Some(&target) {
-                            this.drop_into = None;
-                            cx.notify();
-                        }
-                        return;
-                    };
-                    let dragged = event.drag(cx);
-                    let into = (drop_into(event.bounds, event.event.position)
-                        && this.accepts(dragged, &target, cx))
-                    .then(|| target.clone());
-                    let gap = match (&into, dragged.is_group(), held) {
-                        (Some(_), _, _) | (None, true, _) => None,
-                        (None, false, true) => Some(gap),
-                        (None, false, false) => Some(count),
-                    };
-                    if this.drop_gap != gap || this.drop_into != into {
-                        this.drop_gap = gap;
-                        this.drop_into = into;
-                        cx.notify();
-                    }
-                }),
+                .expanded(open)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.playlists_open = !this.playlists_open;
+                    cx.notify();
+                })),
             );
 
         div()
-            .id(SharedString::from(format!("pinned-slot-{key}")))
-            .role(Role::ListItem)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(total)
-            .relative()
-            .flex_none()
+            .id("sidebar-playlists")
+            .flex()
+            .flex_col()
             .w_full()
-            .min_w_0()
-            .child(card)
-            .when_some(edge, |this, edge| this.child(drop_marker(edge, cx)))
+            .child(row)
+            .when(open, |item| {
+                let count = entries.len();
+                item.child(
+                    div()
+                        .id("sidebar-playlist-entries")
+                        .role(Role::List)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pl(theme.metrics.control_small)
+                        .children(entries.iter().enumerate().map(|(index, (shelf, entry))| {
+                            self.playlist_entry(*shelf, entry, index, count, cx)
+                        })),
+                )
+            })
             .into_any_element()
     }
 
-    /// Whether `target` takes every dragged song: a playlist the listener may edit, on the same
-    /// shelf as the songs, since a provider adds only its own tracks.
+    /// Draws a playlist or folder and the open folder's nested entries.
+    fn playlist_entry(
+        &self,
+        shelf: Shelf,
+        entry: &SidebarPlaylistEntry,
+        index: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        match entry {
+            SidebarPlaylistEntry::Playlist { id, name, pin } => {
+                let destination = Destination::Playlist(id.text().into());
+                let key = sidebar_entry_key("playlist", shelf, id);
+                let target = Pin::new(PinKind::Playlist, id.to_string(), name.clone());
+                let aimed = self.drop_into.as_ref() == Some(&target);
+                let row = div()
+                    .id(key.clone())
+                    .role(Role::ListItem)
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(count)
+                    .w_full()
+                    .child(
+                        Button::new(key)
+                            .ghost()
+                            .label(name.clone())
+                            .tint(theme.muted_foreground)
+                            .gap_2p5()
+                            .justify_start()
+                            .lit(aimed, theme.sidebar_accent)
+                            .active(move |style| style.bg(theme.sidebar_accent))
+                            .w_full()
+                            .on_click(move |_, _, cx| navigate(destination.clone(), cx)),
+                    )
+                    .when_some(pin.clone(), |row, pin| {
+                        row.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.track_menu.reset(cx);
+                                this.context_menu = Some((pin.clone(), event.position));
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .on_drag_move(cx.listener({
+                        let target = target.clone();
+                        move |this, event: &DragMoveEvent<DraggedPin>, _, cx| {
+                            let dragged = event.drag(cx);
+                            let into = (drop_into_bounds(event.bounds, event.event.position)
+                                && this.accepts(dragged, &target, cx))
+                            .then(|| target.clone());
+                            if this.drop_into != into {
+                                this.drop_into = into;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedPin, window, cx| {
+                        this.drop_into = None;
+                        if !this.accepts(dragged, &target, cx) {
+                            return;
+                        }
+                        match dragged.is_group() {
+                            true => this.add_all_into(&target, &dragged.pins(), cx),
+                            false => this.add_into(&target, &dragged.pin, window, cx),
+                        }
+                    }));
+                row.into_any_element()
+            }
+            SidebarPlaylistEntry::Folder { id, name, entries } => {
+                let open = self.folders_open.contains(id);
+                let folder_id = id.clone();
+                let destination = Destination::Folder(id.text().into());
+                let key = sidebar_entry_key("folder", shelf, id);
+                let link = sidebar_entry_key("folder-link", shelf, id);
+                let toggle = sidebar_entry_key("folder-toggle", shelf, id);
+                div()
+                    .id(key.clone())
+                    .role(Role::ListItem)
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(count)
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .child(
+                                Button::new(link)
+                                    .ghost()
+                                    .icon(PinKind::Folder.icon())
+                                    .label(name.clone())
+                                    .tint(theme.muted_foreground)
+                                    .gap_2p5()
+                                    .justify_start()
+                                    .lit(false, theme.sidebar_accent)
+                                    .active(move |style| style.bg(theme.sidebar_accent))
+                                    .flex_1()
+                                    .on_click(move |_, _, cx| navigate(destination.clone(), cx)),
+                            )
+                            .child(
+                                nav_icon(
+                                    toggle,
+                                    "sidebar-folder-toggle",
+                                    chevron(open),
+                                    theme.muted_foreground,
+                                    theme.sidebar_accent,
+                                )
+                                .expanded(open)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if !this.folders_open.remove(&folder_id) {
+                                            this.folders_open.insert(folder_id.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .when(open, |folder| {
+                        folder.child(
+                            div()
+                                .id(sidebar_entry_key("folder-entries", shelf, id))
+                                .role(Role::List)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .pl(theme.metrics.control_small)
+                                .children(entries.iter().enumerate().map(|(index, entry)| {
+                                    self.playlist_entry(shelf, entry, index, entries.len(), cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Whether a dragged selection contains only songs from the target playlist's shelf.
     fn accepts(&self, dragged: &DraggedPin, target: &Pin, cx: &App) -> bool {
         let playlist = state::pinned_item(target);
         let shelf = Shelf::of(&playlist);
@@ -768,8 +610,7 @@ impl SidebarLeft {
             && self.library.read(cx).is_editable(&playlist)
     }
 
-    /// Adds a dropped selection of songs to a playlist in their order, leaving out the songs the
-    /// playlist is known to hold and repeats within the selection.
+    /// Adds a selection to a playlist in order, leaving out known tracks and repeats.
     fn add_all_into(&self, target: &Pin, songs: &[Pin], cx: &mut Context<Self>) {
         let playlist = state::pinned_item(target);
         let library = self.library.read(cx);
@@ -786,8 +627,7 @@ impl SidebarLeft {
         });
     }
 
-    /// Adds a dropped song to a playlist, and asks first when the playlist holds the song already.
-    /// Shift held on the drop moves the song instead.
+    /// Adds one song, asking before a duplicate and moving it when Shift is held.
     fn add_into(&self, target: &Pin, song: &Pin, window: &mut Window, cx: &mut Context<Self>) {
         let library = self.library.read(cx);
         let Some(playlist) = library.playlist(&state::pinned_item(target)).cloned() else {
@@ -816,11 +656,10 @@ impl SidebarLeft {
         }
     }
 
-    /// What a moved song leaves. The favorites count only on a `Shape::Saved` shelf, since a
-    /// catalog page lists every song.
+    /// What a moved song leaves, if its source is editable.
     fn leaves(&self, song: &Pin, target: &ItemId, cx: &App) -> Option<Leaving> {
         let library = self.library.read(cx);
-        match leaving(song.origin.as_ref()?)? {
+        match crate::shared::pins::leaving(song.origin.as_ref()?)? {
             Leaving::Liked => {
                 (library.shape(Shelf::Streaming) == Shape::Saved).then_some(Leaving::Liked)
             }
@@ -828,6 +667,38 @@ impl SidebarLeft {
                 (id != *target && library.is_editable(&id)).then_some(Leaving::Playlist(id))
             }
         }
+    }
+
+    /// A heading over a group of entries, set like a settings group's heading. It starts where
+    /// the glyphs of the rows below it start.
+    fn section(&self, key: &'static str, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(theme.metrics.control_small)
+            .pl(ROW_INSET)
+            .mt(theme.metrics.pad)
+            .child(
+                Label::new(i18n::lookup(key, None))
+                    .eyebrow()
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .into_any_element()
+    }
+
+    /// A rule between two groups on the rail, where there is no room for a heading.
+    fn divider(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+
+        div()
+            .h(BORDER)
+            .mx_2()
+            .my_1()
+            .bg(theme.sidebar_border)
+            .into_any_element()
     }
 
     fn persist(&self, cx: &mut Context<Self>) {
@@ -848,16 +719,12 @@ impl Render for SidebarLeft {
         let foot = super::foot_radius(window, cx);
 
         self.adapt(super::Chrome::reserved_right(cx), window, cx);
-
         if !cx.has_active_drag() {
-            self.dropping = false;
-            self.drop_gap = None;
             self.drop_into = None;
         }
 
         panels::animate(window, cx);
-        let mut rows = self.navigation(window, cx);
-        rows.extend(self.pins(window, cx));
+        let rows = self.navigation(window, cx);
 
         let overlaid = self.overlays();
         let rail = self.folded();
@@ -889,40 +756,6 @@ impl Render for SidebarLeft {
                 };
                 this.resize
                     .drag_to(width, this.rest_width(), this.rail_width, MIN_WIDTH);
-                cx.notify();
-            }))
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<DraggedPin>, _, cx| {
-                    // The sidebar takes any pin, so a row dropped here stays where it came from.
-                    event
-                        .drag(cx)
-                        .mark_taken(event.bounds.contains(&event.event.position));
-                    if this.dropping {
-                        return;
-                    }
-                    this.dropping = true;
-                    // A drag has nowhere to land while the section is closed, so open it.
-                    if !this.pinned_open {
-                        this.pinned_open = true;
-                        this.settings.update(cx, |settings, cx| {
-                            settings.set_sidebar_pinned_open(true, cx)
-                        });
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_drop(cx.listener(|this, dragged: &DraggedPin, window, cx| {
-                let gap = this.drop_gap.take();
-                this.dropping = false;
-                match (this.drop_into.take(), dragged.is_group()) {
-                    (Some(playlist), true) => this.add_all_into(&playlist, &dragged.pins(), cx),
-                    (Some(playlist), false) => this.add_into(&playlist, &dragged.pin, window, cx),
-                    (None, true) => {}
-                    (None, false) => {
-                        let pin = dragged.pin.clone().origin(None);
-                        this.pins.update(cx, |pins, cx| pins.place(pin, gap, cx));
-                    }
-                }
                 cx.notify();
             }))
             .when(
@@ -1025,7 +858,7 @@ pub(crate) fn sidebar_width(settings: &AppSettings) -> Pixels {
     px(settings.sidebar_width()).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
-/// One pinned cover's glance plus the rail's padding and border.
+/// One pin's glance plus the rail's padding and border.
 fn rail_width(window: &Window, cx: &App) -> Pixels {
     let glance = ui::Card::glance_size(window, cx);
     ui::snapped(
@@ -1034,65 +867,74 @@ fn rail_width(window: &Window, cx: &App) -> Pixels {
     )
 }
 
-/// The kind of an entry, behind a dimmed pin when it is one of the pinned ones.
-fn caption(kind: &'static str, marked: bool, cx: &App) -> impl IntoElement {
-    let theme = *cx.theme();
-
-    div()
-        .flex()
-        .items_center()
-        .gap(theme.metrics.pad / 4.)
-        .min_w_0()
-        .when(marked, |row| {
-            row.child(
-                svg()
-                    .path(icons::path("icons/pin.svg"))
-                    .flex_none()
-                    .size(theme.text(Text::Tiny))
-                    .text_color(theme.primary.opacity(PIN_MARK)),
-            )
+/// Builds the shelf's top-level folders and unpinned playlists.
+fn sidebar_playlists(
+    library: &Library,
+    shelf: Shelf,
+    pinned: &HashSet<ItemId>,
+) -> (Vec<SidebarPlaylistEntry>, Vec<SidebarPlaylistEntry>) {
+    let outline = library.outline(shelf);
+    let folders = outline
+        .top()
+        .iter()
+        .filter_map(|id| outline.folder(id))
+        .map(|folder| sidebar_folder(library, shelf, folder, pinned))
+        .collect();
+    let playlists = library
+        .state(shelf)
+        .playlists()
+        .iter()
+        .filter(|playlist| !outline.is_filed(&playlist.id) && !pinned.contains(&playlist.id))
+        .map(|playlist| SidebarPlaylistEntry::Playlist {
+            id: playlist.id.clone(),
+            name: playlist.name.clone(),
+            pin: None,
         })
-        .child(div().min_w_0().truncate().child(i18n::lookup(kind, None)))
+        .collect();
+    (folders, playlists)
 }
 
-fn hint(cx: &App) -> AnyElement {
-    let theme = *cx.theme();
-
-    div()
-        .flex()
-        .flex_none()
-        .min_w_0()
-        .items_center()
-        .justify_center()
-        // A narrow sidebar wraps the line, so the box grows rather than the text spilling out.
-        .min_h(HINT_HEIGHT)
-        .mx_2()
-        .px_2()
-        .py_1()
-        .rounded(theme.radius)
-        .border_1()
-        .border_dashed()
-        .border_color(theme.sidebar_border)
-        .text_size(theme.text(Text::Small))
-        .text_color(theme.muted_foreground)
-        .text_center()
-        .child(
-            Label::new(i18n::lookup("nav-pin-hint", None))
-                .spoken("sidebar-pin-hint")
-                .min_w_0(),
-        )
-        .into_any_element()
+/// Builds a folder and the entries it directly contains, preserving provider order.
+fn sidebar_folder(
+    library: &Library,
+    shelf: Shelf,
+    folder: &Folder,
+    pinned: &HashSet<ItemId>,
+) -> SidebarPlaylistEntry {
+    let outline = library.outline(shelf);
+    let entries = folder
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Filed::Playlist(id) if !pinned.contains(id) => {
+                library
+                    .playlist(id)
+                    .map(|playlist| SidebarPlaylistEntry::Playlist {
+                        id: playlist.id.clone(),
+                        name: playlist.name.clone(),
+                        pin: None,
+                    })
+            }
+            Filed::Playlist(_) => None,
+            Filed::Folder(id) => outline
+                .folder(id)
+                .map(|folder| sidebar_folder(library, shelf, folder, pinned)),
+        })
+        .collect();
+    SidebarPlaylistEntry::Folder {
+        id: folder.id.clone(),
+        name: folder.name.clone(),
+        entries,
+    }
 }
 
-fn vacancy() -> AnyElement {
-    Vacancy::new(i18n::lookup("nav-nothing-pinned", None))
-        .spoken("sidebar-nothing-pinned")
-        .icon("icons/pin.svg")
-        .compact()
-        .flex_none()
-        .h(VACANCY_HEIGHT)
-        .px_2()
-        .into_any_element()
+/// Makes a stable row key from the shelf and the typed item id.
+fn sidebar_entry_key(kind: &str, shelf: Shelf, id: &ItemId) -> SharedString {
+    let shelf = match shelf {
+        Shelf::Streaming => "streaming",
+        Shelf::Local => "local",
+    };
+    SharedString::from(format!("sidebar-{shelf}-{kind}-{}", id.text()))
 }
 
 fn chevron(open: bool) -> &'static str {
