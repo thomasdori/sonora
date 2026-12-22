@@ -1,0 +1,14 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Rebuild and run Sonora",
+      "type": "process",
+      "command": "nix",
+      "args": ["develop", "--command", "cargo", "run", "--locked", "--package", "sonora"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    }
+  ]
+}

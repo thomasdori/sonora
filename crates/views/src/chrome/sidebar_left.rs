@@ -13,10 +13,10 @@ use gpui::{
 };
 use gpui::{Window, div, px};
 use music::{ItemId, Shape};
-use router::{Destination, LibraryTab, Navigation, NavigationEvent, navigate};
+use router::{Destination, NavigationEvent, navigate};
 use state::{
-    Addition, AppSettings, Filed, Folder, Leaving, Library, Pins, Playback, Shelf, Slot, Sonora,
-    Variant,
+    Addition, AppSettings, Filed, Folder, Item, Leaving, Library, Pins, Playback, Shelf, Slot,
+    Sonora, Variant,
 };
 
 use crate::chrome::panels;
@@ -32,11 +32,11 @@ const BORDER: Pixels = px(1.);
 /// How far the scrollbar's thumb stands in from the sidebar's edge, which sets it about midway
 /// between the rows and the sheet's edge.
 const BAR_INSET: Pixels = px(2.);
-/// The side padding of a navigation row, which the library heading lines up with. It matches
-/// the regular `ui::Button`.
+/// The side padding of a navigation row, which sidebar headings line up with. It matches the
+/// regular `ui::Button`.
 const ROW_INSET: Pixels = px(12.);
 
-/// One playlist or folder in the sidebar's nested playlist list.
+/// One playlist or folder in the sidebar's playlist list.
 enum SidebarPlaylistEntry {
     Playlist {
         id: ItemId,
@@ -52,7 +52,6 @@ enum SidebarPlaylistEntry {
 
 pub(crate) struct SidebarLeft {
     settings: Entity<AppSettings>,
-    trail: Entity<Navigation>,
     width: Pixels,
     open: bool,
     /// Whether the listener folded the sidebar down to the rail.
@@ -65,7 +64,6 @@ pub(crate) struct SidebarLeft {
     cramped: bool,
     forced: Option<bool>,
     resize: super::SidebarResize,
-    playlists_open: bool,
     folders_open: HashSet<ItemId>,
     pins: Entity<Pins>,
     library: Entity<Library>,
@@ -121,7 +119,6 @@ impl SidebarLeft {
 
         Self {
             settings,
-            trail,
             width,
             open,
             rail,
@@ -131,7 +128,6 @@ impl SidebarLeft {
             forced: None,
             cramped: false,
             resize: Default::default(),
-            playlists_open: false,
             folders_open: HashSet::new(),
             pins,
             library,
@@ -294,9 +290,9 @@ impl SidebarLeft {
         cx.refresh_windows();
     }
 
-    /// The sidebar's two slots of navigation rows, on the rail and in the full sidebar alike: the
-    /// rows on top, then the library's under a heading, or a rule on the rail. While the bars are
-    /// arranged both slots show as tiles, empty or not.
+    /// The sidebar's two slots of navigation rows, on the rail and in the full sidebar alike.
+    /// Full sidebars keep playlists in their own section; while the bars are arranged both slots
+    /// show as tiles, empty or not.
     fn navigation(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let folded = self.folded();
         let variant = match folded {
@@ -324,19 +320,26 @@ impl SidebarLeft {
         }
         let top = self.navigation_slot(Slot::Sidebar, variant, window, cx);
         let library = self.navigation_slot(Slot::Library, variant, window, cx);
+        let playlist_section = !folded
+            && panels::items(Slot::Library, cx).contains(&Item::Playlists)
+            && panels::present(Item::Playlists, window, cx);
         let (some_top, some_library) = (!top.is_empty(), !library.is_empty());
         rows.extend(top);
         match folded {
             true if some_top && some_library => rows.push(self.divider(cx)),
             true => {}
-            false if some_library => rows.push(self.section("sidebar-library", cx)),
+            false if some_top && some_library => rows.push(self.section("sidebar-library", cx)),
             false => {}
         }
         rows.extend(library);
+        if playlist_section {
+            rows.push(self.section("sidebar-playlists", cx));
+            rows.push(self.playlist_entries(cx));
+        }
         rows
     }
 
-    /// Draws one sidebar slot, expanding Playlists when the full library slot is shown.
+    /// Draws one sidebar slot, leaving the full sidebar's playlists for its dedicated section.
     fn navigation_slot(
         &self,
         slot: Slot,
@@ -348,9 +351,7 @@ impl SidebarLeft {
             .into_iter()
             .map(|item| {
                 let element = match (slot, item, variant) {
-                    (Slot::Library, state::Item::Playlists, Variant::Full) => {
-                        Some(self.playlists_item(cx))
-                    }
+                    (Slot::Library, Item::Playlists, Variant::Full) => None,
                     _ => panels::control(item, slot, variant, window, cx),
                 };
                 (item, element)
@@ -359,103 +360,47 @@ impl SidebarLeft {
         panels::lay_out(slot, drawn, cx)
     }
 
-    /// Draws the Playlists navigation row and, when expanded, its playlist-name links.
-    fn playlists_item(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let open = self.playlists_open;
-        let destination = Destination::Library(LibraryTab::Playlists);
-        let active = destination.same_section(&self.trail.read(cx).current());
-        let entries = match open {
-            true => {
-                let pins = self.pins.read(cx).entries(cx);
-                let mut pinned_ids = HashSet::new();
-                let mut pinned_playlists = Vec::new();
-                for pin in pins.iter().filter(|pin| pin.kind == PinKind::Playlist) {
-                    let id = state::pinned_item(pin);
-                    pinned_ids.insert(id.clone());
-                    pinned_playlists.push((
-                        Shelf::of(&id),
-                        SidebarPlaylistEntry::Playlist {
-                            id,
-                            name: pin.title.clone(),
-                            pin: Some(pin.clone()),
-                        },
-                    ));
-                }
+    /// Draws the playlists, folders and pinned playlists kept in the sidebar's Playlist section.
+    fn playlist_entries(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pins = self.pins.read(cx).entries(cx);
+        let mut pinned_ids = HashSet::new();
+        let mut entries = Vec::new();
+        for pin in pins.iter().filter(|pin| pin.kind == PinKind::Playlist) {
+            let id = state::pinned_item(pin);
+            pinned_ids.insert(id.clone());
+            entries.push((
+                Shelf::of(&id),
+                SidebarPlaylistEntry::Playlist {
+                    id,
+                    name: pin.title.clone(),
+                    pin: Some(pin.clone()),
+                },
+            ));
+        }
 
-                let library = self.library.read(cx);
-                let mut folders = Vec::new();
-                let mut playlists = Vec::new();
-                for shelf in [Shelf::Streaming, Shelf::Local] {
-                    let (shelf_folders, shelf_playlists) =
-                        sidebar_playlists(&library, shelf, &pinned_ids);
-                    folders.extend(shelf_folders.into_iter().map(|entry| (shelf, entry)));
-                    playlists.extend(shelf_playlists.into_iter().map(|entry| (shelf, entry)));
-                }
-                pinned_playlists.extend(folders);
-                pinned_playlists.extend(playlists);
-                pinned_playlists
-            }
-            false => Vec::new(),
-        };
+        let library = self.library.read(cx);
+        let mut folders = Vec::new();
+        let mut playlists = Vec::new();
+        for shelf in [Shelf::Streaming, Shelf::Local] {
+            let (shelf_folders, shelf_playlists) =
+                sidebar_playlists(&library, shelf, &pinned_ids);
+            folders.extend(shelf_folders.into_iter().map(|entry| (shelf, entry)));
+            playlists.extend(shelf_playlists.into_iter().map(|entry| (shelf, entry)));
+        }
+        entries.extend(folders);
+        entries.extend(playlists);
 
-        let row = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .child(
-                crate::shared::nav::nav_row(
-                    "sidebar-playlists-link",
-                    "nav-playlists",
-                    theme.muted_foreground,
-                    theme.sidebar_accent,
-                )
-                .icon(LibraryTab::Playlists.icon())
-                .flex_1()
-                .lit(active, theme.sidebar_accent)
-                .tint(match active {
-                    true => theme.foreground,
-                    false => theme.muted_foreground,
-                })
-                .when(active, |button| button.aria_selected(true))
-                .on_click(move |_, _, cx| navigate(destination.clone(), cx)),
-            )
-            .child(
-                nav_icon(
-                    "sidebar-playlists-toggle",
-                    "sidebar-playlists-toggle",
-                    chevron(open),
-                    theme.muted_foreground,
-                    theme.sidebar_accent,
-                )
-                .expanded(open)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.playlists_open = !this.playlists_open;
-                    cx.notify();
-                })),
-            );
-
+        let count = entries.len();
         div()
             .id("sidebar-playlists")
             .flex()
             .flex_col()
             .w_full()
-            .child(row)
-            .when(open, |item| {
-                let count = entries.len();
-                item.child(
-                    div()
-                        .id("sidebar-playlist-entries")
-                        .role(Role::List)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .pl(theme.metrics.control_small)
-                        .children(entries.iter().enumerate().map(|(index, (shelf, entry))| {
-                            self.playlist_entry(*shelf, entry, index, count, cx)
-                        })),
-                )
-            })
+            .role(Role::List)
+            .gap_1()
+            .children(entries.iter().enumerate().map(|(index, (shelf, entry))| {
+                self.playlist_entry(*shelf, entry, index, count, cx)
+            }))
             .into_any_element()
     }
 

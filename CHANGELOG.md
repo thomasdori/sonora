@@ -63,6 +63,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Show sidebar playlists in their own section.
 - Show tables directly in the page, without nested frames.
 - Instrumental breaks in synced lyrics show springy, breathing dots instead of notes.
 - The account menu is only as wide as its rows, with no gap before a submenu's arrow.

@@ -63,6 +63,7 @@ nav-new = Editors' Picks
 nav-search = Search
 nav-library = Your Library
 sidebar-library = Library
+sidebar-playlists = Playlists
 nav-settings = Settings
 account-view = View account
 account-manage = Manage accounts
