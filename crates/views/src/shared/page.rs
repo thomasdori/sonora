@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, Entity, GlobalElementId,
-    InspectorElementId, Interactivity, LayoutId, Pixels, StyleRefinement, Window, div,
+    InspectorElementId, Interactivity, LayoutId, Pixels, StyleRefinement, Window, div, px,
 };
 
 use ui::ActiveTheme as _;
@@ -14,6 +14,9 @@ use ui::{
 use crate::chrome::Chrome;
 use crate::shared::hero::{FoldHeights, PageHero};
 use crate::shared::stage::{Fold, Stage, StickyHero};
+
+/// The width of a table border, retained for the shared sticky hero's framed-page layout.
+pub(crate) const TABLE_BORDER: Pixels = px(1.);
 
 /// How long after the page last moved its glass still blurs the cheaper way, which outlasts
 /// the gap between two frames of a slow scroll.
@@ -335,7 +338,14 @@ impl RenderOnce for Page {
             false => Chrome::sides(self.side, window, cx),
         };
         let hero = sticky.zip(fold).map(|(sticky, (fold, above))| {
-            StickyHero::new(sticky.hero, fold, above, &self.bar, hero_sides)
+            StickyHero::new(
+                sticky.hero,
+                fold,
+                above,
+                &self.bar,
+                hero_sides,
+                sticky.heights.pad,
+            )
         });
         let scroller = self
             .scroller

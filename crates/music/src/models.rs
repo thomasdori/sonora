@@ -501,8 +501,12 @@ pub struct RadioStation {
     pub address: String,
     /// The station's own website.
     pub homepage: Option<String>,
-    /// A picture of the station's logo, as a web address or a `file://` path.
+    /// The picture of the station's logo the listener picked, as a web address or a `file://`
+    /// path.
     pub cover: Option<String>,
+    /// The picture the server keeps for a station it lists, shown when the listener picked none.
+    /// Its address signs in to the server, so it never reaches the editor or an exported list.
+    pub server_cover: Option<String>,
 }
 
 impl RadioStation {
@@ -512,10 +516,15 @@ impl RadioStation {
         Track {
             id: Some(TrackId::Station(self.address.clone())),
             name: self.name.clone(),
-            cover: self.cover.as_deref().map(Arc::from),
+            cover: self.artwork().map(Arc::from),
             playable: true,
             ..Track::default()
         }
+    }
+
+    /// The picture to draw for the station: the listener's own, else the server's.
+    pub fn artwork(&self) -> Option<&str> {
+        self.cover.as_deref().or(self.server_cover.as_deref())
     }
 
     /// The host of the station's website, or of its stream when it names no website.
@@ -1172,6 +1181,22 @@ impl Lyrics {
         match self {
             Self::Plain { text, .. } => text.trim().is_empty(),
             Self::Synced { lines } => lines.is_empty(),
+        }
+    }
+
+    /// The words of the whole sheet without timing, one sung line a line, backing vocals
+    /// included.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Plain { text, .. } => text.clone(),
+            Self::Synced { lines } => lines
+                .iter()
+                .flat_map(|line| {
+                    std::iter::once(line.text.as_str())
+                        .chain(line.secondary.iter().map(|lane| lane.text.as_str()))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 

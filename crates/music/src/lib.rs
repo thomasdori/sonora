@@ -895,11 +895,10 @@ pub enum PlaybackEvent {
     SteppedBack {
         id: Option<TrackId>,
     },
-    /// Track `id` could not be loaded. `timed_out` says the host it came from never answered in
-    /// time, so the listener can be pointed at their connection rather than at the track.
+    /// Track `id` could not be loaded, for the reason `cause` gives.
     Unavailable {
         id: Option<TrackId>,
-        timed_out: bool,
+        cause: Unplayable,
     },
     /// The provider turned the load down for now, as it does under a rate limit, so the same
     /// track may play after a wait.
@@ -1167,11 +1166,24 @@ pub enum SignIn {
     Anonymous,
     Secret,
     Path(Vec<PathBuf>),
+    /// A server of the user's own. An empty password on an account that is already stored keeps
+    /// the stored one, so an edit can change the address or the name alone. `name` is what the
+    /// user calls the connection, `None` to go by the username.
     Credentials {
         server: String,
         username: String,
         password: String,
+        name: Option<String>,
     },
+}
+
+/// What a stored sign-in to a server of the user's own was made with, for the form that edits
+/// it. The password stays out, so the form leaves it empty to keep the stored one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connection {
+    pub server: String,
+    pub username: String,
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1203,6 +1215,44 @@ impl std::fmt::Display for Throttled {
 }
 
 impl std::error::Error for Throttled {}
+
+/// Why a track could not be loaded, as far as the listener can be told something useful.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unplayable {
+    /// The track failed and nothing more is known.
+    Failed,
+    /// The host the track came from never answered in time, so the connection is suspect rather
+    /// than the track.
+    TimedOut,
+    /// The provider licenses the track only to apps Widevine has verified. See
+    /// [`UnverifiedHost`].
+    Unverified,
+}
+
+impl Unplayable {
+    /// Reads the reason out of a failed load.
+    pub fn of(error: &anyhow::Error) -> Self {
+        match error.is::<UnverifiedHost>() {
+            true => Self::Unverified,
+            false if trouble::timed_out(&format!("{error:#}")) => Self::TimedOut,
+            false => Self::Failed,
+        }
+    }
+}
+
+/// A license server refusing Sonora because Widevine has not verified the app around the module.
+/// Browsers carry a signature for that on Windows and macOS and Sonora has none, so every
+/// protected track of that provider fails there while its clear ones play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnverifiedHost;
+
+impl std::fmt::Display for UnverifiedHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the license server only answers apps widevine has verified")
+    }
+}
+
+impl std::error::Error for UnverifiedHost {}
 
 /// A provider refusing to stream full tracks because the account's plan does not include them.
 /// Every other track fails the same way, so the engine reports it once and playback stops.
@@ -1483,6 +1533,11 @@ pub trait MusicProvider: Send + Sync {
         None
     }
     fn location(&self) -> Option<String> {
+        None
+    }
+    /// The stored sign-in to a server of the user's own, for a form that changes its address,
+    /// username, password or name. `None` where the sign-in cannot be edited this way.
+    fn connection(&self) -> Option<Connection> {
         None
     }
     /// The host to open a connection to when checking whether the network is back. `None`
